@@ -1,26 +1,34 @@
-# El cifrado en el frontend como falsa sensación de seguridad
+# Race Conditions / TOCTOU
 
-## El escenario
+## Qué es una race condition
 
-Un equipo de desarrollo de una app financiera cifra, con JavaScript en el navegador del usuario, todo el body de las peticiones POST y los parámetros sensibles antes de mandarlos al backend. Los arquitectos afirman que, gracias a eso, es imposible que un atacante intercepte y manipule los valores con un proxy como Burp, porque "todo viaja encriptado".
+Una condición de carrera (race condition) pasa cuando el resultado de una operación depende del **orden y el momento** en que se ejecutan varios procesos en paralelo, y ese orden no está bien controlado. El caso clásico en seguridad web es el **TOCTOU** (Time-Of-Check to Time-Of-Use): hay una diferencia de tiempo entre el momento en que el sistema **chequea** una condición y el momento en que **la usa**, y en esa ventana un atacante mete más peticiones.
 
-## Por qué es una falsa sensación de seguridad
+## El ejemplo del código de descuento de un solo uso
 
-El error de diseño es de base: **si el cifrado lo hace el propio navegador con JavaScript, entonces toda la lógica para cifrar (y la clave) tiene que estar presente del lado del cliente, que es justamente el lado que controla el atacante.**
+Pensemos un código de descuento que se puede canjear una sola vez. La lógica del servidor, simplificada, es:
 
-El usuario (o el atacante) tiene acceso total a su propio navegador: puede leer el código JavaScript que descarga y ejecutarlo paso a paso y ver las variables. El cifrado protege el dato **mientras viaja por la red**, pero el atacante no necesita atacar la red: él está sentado en uno de los dos extremos, antes de que el cifrado ocurra y después de que el descifrado ocurra.
+1. Buscar el código en la base de datos.
+2. Verificar que no esté usado (`usado = false`).
+3. Aplicar el descuento / sumar el saldo.
+4. Marcar el código como usado (`usado = true`).
 
-Es decit la petición viaja cifrada, pero el atacante tiene la máquina que cifra. Así que puede ver el dato justo antes de que se cifre, y puede cifrar cualquiera usando la misma función que usa la aplicación. El cifrado no agrega ninguna barrera real; solo agrega un paso.
+El ataque consiste en mandar **muchas peticiones al mismo tiempo**, de modo que todas lleguen al paso 2 **antes** de que cualquiera llegue al paso 4.
 
-Además, esto no reemplaza a HTTPS (que ya cifra el canal). Montar un cifrado propio arriba suele ser peor, porque se implementa mal y da una confianza que no corresponde.
+Si mando 50 peticiones casi simultáneas, las 50 consultan la base en un momento donde el código todavía figura como no usado. Las 50 pasan la validación, aplican el descuento, y recién después cada una marca el código como usado. 
 
-## Pasos que haría un atacante para evadirlo
+## Cómo se arma el ataque con herramientas
 
-A grandes rasgos, el camino para saltear este tipo de protección es:
+Para que las peticiones lleguen lo más juntas posible se usan técnicas de envío paralelo. El **Turbo Intruder** de Burp Suite permite scriptear el envío de decenas o cientos de peticiones y, con HTTP/1.1, usar la técnica del "last-byte sync": mandar casi toda cada petición y dejar el último byte, para después soltar el último byte de todas juntas y que el servidor las procese prácticamente en el mismo instante. Con HTTP/2 se puede mandar todo en un solo paquete (single-packet attack), que reduce todavía más la variabilidad de la red. La idea en los dos casos es la misma: achicar al máximo la ventana de tiempo entre peticiones para caer justo en la ventana TOCTOU del servidor.
 
-1. **Leer el JavaScript de la aplicación.** Como el navegador tiene que descargar el código para poder cifrar, el atacante lo lee en las herramientas de desarrollador y encuentra la función que hace el cifrado y de dónde sale la clave.
-2. **Trabajar antes del cifrado, no después.** En vez de interceptar la petición ya cifrada con el proxy, el atacante se mete en el punto donde el dato todavía está en claro: por ejemplo, poniendo un breakpoint en la función de cifrado para ver y cambiar el valor antes de que se procese, o llamando a la propia función de cifrado de la página desde la consola con el valor manipulado que quiere mandar.
-3. **Reusar la función legítima de la aplicación** para cifrar el payload alterado, de modo que el resultado sea un dato cifrado perfectamente válido que el backend va a descifrar y aceptar.
-4. **Mandar la petición** con ese valor cifrado "a medida".
+## Por qué es grave y cómo se mitiga
 
-El resultado es que el backend recibe algo cifrado correctamente, lo descifra y lo procesa, sin darse cuenta de que el contenido fue manipulado. El error es que **la seguridad no puede depender de código que corre en un entorno que controla el atacante**: las validaciones y los controles tienen que estar en el servidor.
+Es crítico en sistemas financieros y de inventario: canjear saldo varias veces, retirar más plata de la que hay, comprar más stock del disponible, votar varias veces, etc.
+
+La mitigación pasa por hacer la operación **atómica**, es decir, que el chequear-y-usar sea un solo paso indivisible:
+
+- **Bloqueos a nivel de base de datos** (`SELECT ... FOR UPDATE`) para que mientras una transacción trabaja con esa fila, las demás esperen.
+- **Transacciones con el nivel de aislamiento adecuado.**
+- **Restricciones únicas (UNIQUE)** en la base, por ejemplo una tabla de "canjes" con constraint que impida registrar dos veces el mismo código para el mismo uso.
+- **Locks / idempotencia** a nivel aplicación.
+- Operaciones condicionales atómicas, tipo `UPDATE ... WHERE usado = false` que devuelva cuántas filas modificó, y solo si modificó 1 seguir.
